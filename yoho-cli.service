@@ -1,0 +1,20 @@
+[Unit]
+Description=Yoho VPN (bundled sing-box)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+StateDirectory=yoho-cli
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/yoho-cli
+ExecStartPre=/usr/local/lib/yoho-vpn/sing-box check -c /etc/yoho-cli/active.json
+ExecStart=/usr/local/lib/yoho-vpn/sing-box run -c /etc/yoho-cli/active.json
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

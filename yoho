@@ -1,0 +1,1278 @@
+#!/usr/bin/python3
+"""Control a Yoho profile using the bundled sing-box and a systemd service."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import curses
+from dataclasses import dataclass, field
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import queue
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ENGINE = "/usr/local/lib/yoho-vpn/sing-box"
+VENDOR = "/usr/local/bin/yoho-vpn"
+SERVICE = "yoho-cli.service"
+CONFIG_DIR = Path("/etc/yoho-cli")
+ACTIVE = CONFIG_DIR / "active.json"
+PREFERRED_NODE = CONFIG_DIR / "preferred-node"
+PROFILES = ("tun", "tun-auto", "proxy", "proxy-auto")
+INTERFACE = "yoho-tun"
+TUN_IPV6 = "fd77:796f:686f::1/126"
+ROUTE_TARGET = {4: "1.1.1.1", 6: "2606:4700:4700::1111"}
+IPV6_PROBE_URLS = (
+    "https://[2606:4700:4700::1111]/cdn-cgi/trace",
+    "https://[2606:4700:4700::1001]/cdn-cgi/trace",
+)
+PROXY_PORT = 2080
+CONTROL = "127.0.0.1:9090"
+NODE_PROBE_URL = "https://1.1.1.1/cdn-cgi/trace"
+PROBE_URLS = ("https://www.gstatic.com/generate_204", "https://example.com/")
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+VENDOR_DIR = CONFIG_HOME / "yoho-vpn"
+
+
+class CommandError(Exception):
+    pass
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+
+def sudo(*args, **kwargs):
+    return run("/usr/bin/sudo", "--", *args, **kwargs)
+
+
+def authorize():
+    run("/usr/bin/sudo", "-v")
+
+
+def systemctl(action, privileged=False, **kwargs):
+    command = ("/usr/bin/systemctl", action, SERVICE)
+    return (sudo if privileged else run)(*command, **kwargs)
+
+
+def service_state():
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "is-active", SERVICE], text=True, capture_output=True
+    )
+    return result.stdout.strip()
+
+
+def profile_path(name):
+    if name not in PROFILES:
+        raise CommandError(f"Unknown profile {name}")
+    return CONFIG_DIR / f"{name}.json"
+
+
+def active_snapshot():
+    try:
+        link = ACTIVE.readlink()
+    except FileNotFoundError:
+        return None
+    if link.parent != Path(".") or not re.fullmatch(
+        r"(tun|proxy)(-auto)?\.[0-9a-f]{16}\.json", link.name
+    ):
+        raise CommandError(f"Unexpected config link {ACTIVE}")
+    return CONFIG_DIR / link
+
+
+def active_profile():
+    snapshot = active_snapshot()
+    return snapshot.name.split(".", 1)[0] if snapshot else None
+
+
+@contextlib.contextmanager
+def configuration_lock():
+    directory = CONFIG_HOME / "yoho-cli"
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def profile_selector(config):
+    selectors = [entry for entry in config.get("outbounds", []) if entry.get("type") == "selector"]
+    final = (config.get("route") or {}).get("final")
+    return next((entry for entry in selectors if entry.get("tag") == final),
+                selectors[0] if len(selectors) == 1 else None)
+
+
+def include_proxy_alias(rules, original_tag, ipv6_tag):
+    for rule in rules:
+        match = rule.get("inbound") or []
+        tags = [match] if isinstance(match, str) else match
+        if original_tag in tags and ipv6_tag not in tags:
+            rule["inbound"] = [*tags, ipv6_tag]
+        include_proxy_alias(rule.get("rules") or [], original_tag, ipv6_tag)
+
+
+def normalize(config, profile):
+    """Set up both address families and keep local proxy listeners private."""
+    if not isinstance(config, dict) or not isinstance(config.get("inbounds"), list):
+        raise CommandError("Yoho returned no usable inbound config.")
+    inbounds = config["inbounds"]
+    mode = profile.split("-", 1)[0]
+    if not inbounds or not all(isinstance(inbound, dict) for inbound in inbounds):
+        raise CommandError("Yoho returned an invalid inbound config.")
+    if mode == "tun":
+        if len(inbounds) != 1 or inbounds[0].get("type") != "tun":
+            raise CommandError("Expected one TUN inbound in the Yoho profile.")
+        tun = inbounds[0]
+        addresses = tun.get("address") or []
+        addresses = [addresses] if isinstance(addresses, str) else list(addresses)
+        families = {ipaddress.ip_interface(address).version for address in addresses}
+        if 4 not in families:
+            addresses.append("172.19.0.1/30")
+        if 6 not in families:
+            addresses.append(TUN_IPV6)
+        routes = tun.get("route_address") or []
+        routes = [routes] if isinstance(routes, str) else list(routes)
+        if routes and not any(ipaddress.ip_network(route, strict=False).version == 6 for route in routes):
+            tun["route_address"] = [*routes, "::/0"]
+        tun.update(stack="gvisor", interface_name=INTERFACE, auto_route=True, address=addresses)
+    else:
+        first = inbounds[0]
+        tag = first.get("tag") or "mixed-in"
+        v6_tag = tag + "-ipv6"
+        known_pair = (len(inbounds) == 2 and inbounds[1].get("type") == "mixed"
+                      and inbounds[1].get("tag") == v6_tag)
+        if first.get("type") != "mixed" or (len(inbounds) != 1 and not known_pair):
+            raise CommandError("Expected the local HTTP/SOCKS inbound in the Yoho profile.")
+        first.update(tag=tag, listen="127.0.0.1", listen_port=PROXY_PORT)
+        ipv6 = dict(first, tag=v6_tag, listen="::1", set_system_proxy=False)
+        config["inbounds"] = [first, ipv6]
+        include_proxy_alias((config.get("route") or {}).get("rules") or [], tag, v6_tag)
+        include_proxy_alias((config.get("dns") or {}).get("rules") or [], tag, v6_tag)
+
+    dns = config.get("dns") or {}
+    if dns.get("strategy") == "ipv4_only":
+        dns["strategy"] = "prefer_ipv4"
+
+    if mode == "tun" and dns.get("servers"):
+        # Feed DNS packets from the local tunnel into the configured split DNS resolver.
+        tag = tun.get("tag") or "tun-in"
+        tun["tag"] = tag
+        route = config.get("route") or {}
+        config["route"] = route
+        rules = route.get("rules") or []
+        rule = {"inbound": [tag], "port": [53], "action": "hijack-dns"}
+        route["rules"] = [rule, *(item for item in rules if item != rule)]
+
+    experimental = config.get("experimental") or {}
+    if not isinstance(experimental, dict):
+        raise CommandError("Yoho returned invalid experimental options.")
+    control = experimental.get("clash_api") or {}
+    if not isinstance(control, dict):
+        raise CommandError("Yoho returned an invalid local controller.")
+    config["experimental"] = experimental
+    experimental["clash_api"] = control
+    control["external_controller"] = CONTROL
+    if not control.get("secret"):
+        control["secret"] = secrets.token_urlsafe(32)
+
+    if not profile.endswith("-auto"):
+        try:
+            preferred = PREFERRED_NODE.read_text().strip()
+        except FileNotFoundError:
+            preferred = ""
+        selector = profile_selector(config)
+        if preferred and selector is not None:
+            match = next((name for name in selector.get("outbounds", [])
+                          if name.partition(":")[0] == preferred), None)
+            if match:
+                selector["default"] = match
+    return config
+
+
+def replace_profile(source, target):
+    tmp = CONFIG_DIR / (".config-" + secrets.token_hex(8))
+    try:
+        sudo("/usr/bin/install", "-m", "0600", source, tmp)
+        sudo("/usr/bin/mv", "-Tf", tmp, target)
+    finally:
+        if tmp.exists():
+            sudo("/usr/bin/rm", "-f", "--", tmp)
+
+
+def select_snapshot(snapshot):
+    if snapshot is None:
+        sudo("/usr/bin/rm", "-f", "--", ACTIVE)
+        return
+    tmp = CONFIG_DIR / (".active-" + secrets.token_hex(8))
+    try:
+        sudo("/usr/bin/ln", "-s", snapshot.name, tmp)
+        sudo("/usr/bin/mv", "-Tf", tmp, ACTIVE)
+    finally:
+        if tmp.is_symlink():
+            sudo("/usr/bin/rm", "-f", "--", tmp)
+
+
+def fetch_profile(profile):
+    token_path = VENDOR_DIR / "token"
+    try:
+        token = token_path.read_text().strip()
+    except FileNotFoundError:
+        token = ""
+    if not token or "\n" in token or "\r" in token:
+        raise CommandError("Sign in with 'yoho login' before refreshing your profile.")
+    mode = profile.split("-", 1)[0]
+    query = urllib.parse.urlencode(
+        {"profile": mode, "auto": int(profile.endswith("-auto")), "clash_api": 1}
+    )
+    url = "https://api.yohovpn.com/v1/me/singbox?" + query
+    with tempfile.TemporaryDirectory(prefix="yoho-profile-") as workspace:
+        download = Path(workspace) / "download.json"
+        ready = Path(workspace) / "profile.json"
+        result = subprocess.run(
+            ["/usr/bin/curl", "-q", "-fsS", "--connect-timeout", "8", "--max-time", "18",
+             "--retry", "2", "--retry-max-time", "30", "--header", "@-",
+             "--output", str(download), "--write-out", "%{http_code}", url],
+            input=f"Authorization: Bearer {token}\n", text=True, capture_output=True
+        )
+        status = result.stdout[-3:]
+        if status == "401":
+            raise CommandError("The Yoho session expired. Run 'yoho login' and retry.")
+        if status == "403":
+            raise CommandError("Yoho denied access to this profile. Check your plan or quota.")
+        if result.returncode or status != "200":
+            info = f"HTTP {status}" if status.isdigit() and status != "000" else (
+                "connection timed out" if result.returncode == 28 else "could not reach Yoho"
+            )
+            raise CommandError(f"Profile refresh failed ({info}). The saved profile is still available.")
+        config = normalize(json.loads(download.read_text()), profile)
+        ready.write_text(json.dumps(config, ensure_ascii=False) + "\n")
+        run(ENGINE, "check", "-c", ready)
+        replace_profile(ready, profile_path(profile))
+        save_probe_settings(config, profile)
+
+
+def materialize_profile(profile, snapshot, node=None):
+    raw = sudo("/usr/bin/cat", profile_path(profile), capture_output=True, text=True).stdout
+    config = normalize(json.loads(raw), profile)
+    if node is not None:
+        set_session_node(config, node)
+    with tempfile.TemporaryDirectory(prefix="yoho-active-") as workspace:
+        ready = Path(workspace) / "profile.json"
+        ready.write_text(json.dumps(config, ensure_ascii=False) + "\n")
+        run(ENGINE, "check", "-c", ready)
+        replace_profile(ready, snapshot)
+
+
+def set_session_node(config, node):
+    selector = profile_selector(config)
+    entries = {entry.get("tag"): entry for entry in config.get("outbounds", [])}
+    available = set()
+    stack = list(selector.get("outbounds", ())) if selector is not None else []
+    visited = set()
+    while stack:
+        tag = stack.pop()
+        if tag in visited or tag not in entries:
+            continue
+        visited.add(tag)
+        entry = entries[tag]
+        if "outbounds" in entry:
+            stack.extend(entry["outbounds"])
+        elif entry.get("type") not in ("direct", "block", "reject", "dns"):
+            available.add(tag)
+    if node not in available:
+        raise CommandError("This node is absent from the saved profile. Refresh and check again.")
+    if node not in selector["outbounds"]:
+        selector["outbounds"].append(node)
+    selector["default"] = node
+
+
+def route_ready(profile, family=4):
+    if profile.startswith("proxy"):
+        host = "127.0.0.1" if family == 4 else "::1"
+        try:
+            with socket.create_connection((host, PROXY_PORT), timeout=0.5):
+                return True
+        except OSError:
+            return False
+    result = subprocess.run(
+        ["/usr/bin/ip", f"-{family}", "-o", "route", "get", ROUTE_TARGET[family]],
+        text=True, capture_output=True,
+    )
+    return result.returncode == 0 and re.search(r"\bdev " + INTERFACE + r"\b", result.stdout) is not None
+
+
+def traffic_ready(profile, family):
+    options = ["--noproxy", "*"]
+    urls = PROBE_URLS if family == 4 else IPV6_PROBE_URLS
+    if profile.startswith("proxy"):
+        address = "127.0.0.1" if family == 4 else "[::1]"
+        options = ["--noproxy", "", "--proxy", f"socks5h://{address}:{PROXY_PORT}"]
+        if family == 4:
+            # An IPv4 proxy listener can relay IPv6. Use literal targets to verify the destination family.
+            urls = ("https://1.1.1.1/cdn-cgi/trace", "https://1.0.0.1/cdn-cgi/trace")
+    for url in urls:
+        result = subprocess.run(
+            ["/usr/bin/curl", "-q", f"-{family}", "-fsS", "--connect-timeout", "4", "--max-time", "6",
+             "--output", "/dev/null", *options, url],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def address_families(profile, *, check=False):
+    ready = {family: route_ready(profile, family) for family in (4, 6)}
+    if not check or not any(ready.values()):
+        return ready
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = {family: pool.submit(traffic_ready, profile, family) for family in ready if ready[family]}
+        return {family: tasks[family].result() if family in tasks else False for family in ready}
+
+
+def print_families(ready, *, checked):
+    available = "verified" if checked else "ready"
+    unavailable = "traffic check failed" if checked else "unavailable"
+    print("  |  ".join(f"IPv{family}: {available if ok else unavailable}" for family, ok in ready.items()))
+
+
+def describe(profile):
+    return f"loopback proxy on port {PROXY_PORT}" if profile.startswith("proxy") else f"tunnel on {INTERFACE}"
+
+
+def wait_connected(profile, *, announce=True):
+    deadline = time.monotonic() + 50
+    partial_attempts = 0
+    ready = {4: False, 6: False}
+    while time.monotonic() < deadline:
+        if service_state() == "failed":
+            break
+        ready = address_families(profile, check=True)
+        if all(ready.values()):
+            break
+        if any(ready.values()):
+            partial_attempts += 1
+            if partial_attempts >= 2:
+                break
+        time.sleep(2)
+    if not any(ready.values()):
+        raise CommandError("The connection did not pass a traffic check. Run 'yoho logs' for details.")
+    if announce:
+        print_connected(profile, ready)
+    return ready
+
+
+def print_connected(profile, ready):
+    print(f"Connected — {describe(profile)} ({profile}).")
+    print_families(ready, checked=True)
+
+
+def connect(profile, *, restart=False, node=None):
+    previous = active_snapshot()
+    previous_profile = previous.name.split(".", 1)[0] if previous else None
+    running = service_state() == "active"
+    if running and previous_profile == profile and not restart and node is None:
+        wait_connected(profile)
+        return
+
+    authorize()
+    if not profile_path(profile).is_file():
+        print(f"Downloading the {profile} profile…", flush=True)
+        fetch_profile(profile)
+    else:
+        print(f"Starting with the saved {profile} profile…", flush=True)
+    snapshot = CONFIG_DIR / f"{profile}.{secrets.token_hex(8)}.json"
+    materialize_profile(profile, snapshot, node)
+    try:
+        select_snapshot(snapshot)
+        systemctl("restart" if running else "start", privileged=True)
+        ready = wait_connected(profile, announce=node is None)
+        if node is not None:
+            chosen = live_catalog()
+            if chosen.snapshot != snapshot or chosen.current != node:
+                raise CommandError("The engine did not select the requested node. Restoring the previous connection.")
+            print_connected(profile, ready)
+            print(f"Node  {node_label(node)[0]}")
+    except (CommandError, OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+        try:
+            systemctl("stop", privileged=True)
+            select_snapshot(previous)
+            if running and previous is not None:
+                systemctl("start", privileged=True)
+            sudo("/usr/bin/rm", "-f", "--", snapshot)
+        except (OSError, subprocess.CalledProcessError):
+            print("Could not fully restore the previous service state. Run 'yoho status'.", file=sys.stderr)
+        raise
+    if previous is not None:
+        sudo("/usr/bin/rm", "-f", "--", previous)
+
+
+def uptime_text():
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", SERVICE],
+        text=True, capture_output=True,
+    )
+    raw = result.stdout.strip()
+    if not raw.isdigit() or int(raw) == 0:
+        return "—"
+    elapsed = max(0, int(time.monotonic() - int(raw) / 1_000_000))
+    hours, seconds = divmod(elapsed, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours}h {minutes:02}m" if hours else f"{minutes}m {seconds:02}s"
+
+
+def resolved_preference():
+    try:
+        return PREFERRED_NODE.read_text().strip() or "automatic"
+    except FileNotFoundError:
+        return "automatic"
+
+
+def status(check=False):
+    state = service_state()
+    profile = active_profile()
+    boot = subprocess.run(
+        ["/usr/bin/systemctl", "is-enabled", SERVICE], capture_output=True, text=True
+    ).stdout.strip()
+    sign_in = "yes" if (VENDOR_DIR / "token").is_file() else "no"
+    print(f"Yoho · {'connected' if state == 'active' else state or 'unavailable'}")
+    print(f"Signed in {sign_in}  |  Boot {'enabled' if boot == 'enabled' else 'disabled'}")
+    print(f"Startup preference  {resolved_preference()}")
+    if profile is None or state not in ("active", "activating"):
+        return 1
+    ready = address_families(profile)
+    print(f"Mode  {profile} · {describe(profile)}  |  Uptime  {uptime_text()}")
+    try:
+        catalog = live_catalog()
+        tag = catalog.current
+        label, node_id = node_label(tag) if tag else ("Unknown","")
+        delay = None
+        if tag and catalog.profile.endswith("-auto"):
+            probe = offline_catalog(catalog.profile)
+            try:
+                if tag in probe.nodes:
+                    delay = probe_delay(probe, tag)
+            finally:
+                probe.close()
+        elif tag:
+            delay = probe_delay(catalog, tag)
+        suffix = f" [{node_id}]" if node_id else ""
+        print(f"Node  {label}{suffix}  |  Delay  {delay} ms (live)" if delay else
+              f"Node  {label}{suffix}  |  Delay  unavailable")
+    except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Node  unavailable  |  Delay  unavailable ({error})")
+    if check:
+        ready = address_families(profile, check=True)
+    print_families(ready, checked=check)
+    return 0 if (all(ready.values()) if check else any(ready.values())) else 1
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, newurl):
+        return None
+
+
+@dataclass
+class Catalog:
+    controller: str
+    secret: str = field(repr=False)
+    selector: str
+    nodes: tuple
+    current: str | None
+    snapshot: Path | None
+    profile: str
+
+    def close(self):
+        if self.cleanup is not None:
+            self.cleanup.close()
+            self.cleanup = None
+
+    cleanup: contextlib.ExitStack | None = None
+    direct_nodes: tuple = ()
+
+
+def control_request(path, secret, *, payload=None, timeout=6, controller=CONTROL):
+    body = None if payload is None else json.dumps(payload).encode()
+    request = urllib.request.Request(
+        f"http://{controller}{path}", data=body, method="GET" if body is None else "PUT",
+        headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=timeout) as response:
+        data = response.read()
+        return json.loads(data) if data else {}
+
+
+def probe_settings_file(profile):
+    return CONFIG_HOME / "yoho-cli" / f"probe-{profile}.json"
+
+
+def account_stamp():
+    try:
+        token = (VENDOR_DIR / "token").read_bytes().strip()
+    except OSError:
+        return None
+    return hashlib.sha256(token).hexdigest() if token else None
+
+
+def operator_profiles(profile, *, exact=False):
+    stamp = account_stamp()
+    if stamp is None:
+        return
+    modes = (profile,) if exact else dict.fromkeys((profile, *PROFILES))
+    for mode in modes:
+        try:
+            cached = json.loads(probe_settings_file(mode).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(cached, dict) and cached.get("account") == stamp:
+            yield cached
+    vendor = VENDOR_DIR / "singbox.json"
+    if not exact or profile == "tun":
+        try:
+            if vendor.stat().st_mtime_ns >= (VENDOR_DIR / "token").stat().st_mtime_ns:
+                saved = json.loads(vendor.read_text())
+                if isinstance(saved, dict):
+                    yield saved
+        except (OSError, ValueError):
+            pass
+
+
+def save_probe_settings(config, profile):
+    # This profile originates from the signed-in user's own provider session.
+    # Retain only fields needed for authenticated local control and offline tests.
+    directory = probe_settings_file(profile).parent
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    route = config.get("route") or {}
+    data = {
+        "account": account_stamp(),
+        "outbounds": config["outbounds"],
+        "dns": config.get("dns"),
+        "route": {key: route[key] for key in ("final", "default_domain_resolver") if key in route},
+        "experimental": {"clash_api": {"secret": config["experimental"]["clash_api"]["secret"]}},
+    }
+    with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as output:
+        path = Path(output.name)
+        try:
+            json.dump(data, output, ensure_ascii=False)
+            output.close()
+            path.replace(probe_settings_file(profile))
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def catalog_from_api(data, controller, *, snapshot, profile, timeout=3):
+    secret = ((data.get("experimental") or {}).get("clash_api") or {}).get("secret")
+    if not secret:
+        raise CommandError("Local controller credentials are unavailable.")
+    api = control_request("/proxies", secret, timeout=timeout, controller=controller).get("proxies", {})
+    configured = profile_selector(data)
+    selector = configured.get("tag") if configured else None
+    if selector not in api or api[selector].get("type") != "Selector":
+        selectors = [name for name, entry in api.items() if entry.get("type") == "Selector"]
+        selector = selectors[0] if len(selectors) == 1 else None
+    if selector is None:
+        raise CommandError("The running profile has no selectable nodes.")
+
+    def leaves(names, visiting):
+        for name in names:
+            if name in visiting or name not in api:
+                continue
+            entry = api[name]
+            if "all" in entry:
+                yield from leaves(entry["all"], visiting | {name})
+            elif entry.get("type") not in ("Direct", "Reject", "Block", "DNS", "Compatible", "Fallback"):
+                yield name
+
+    nodes = tuple(dict.fromkeys(leaves(api[selector].get("all", []), {selector})))
+    if not nodes:
+        raise CommandError("The running profile has no probeable nodes.")
+    current = selector
+    seen = set()
+    while current in api and api[current].get("now") and current not in seen:
+        seen.add(current)
+        current = api[current]["now"]
+    return Catalog(controller, secret, selector, nodes, current if current in nodes else None,
+                   snapshot, profile, direct_nodes=tuple(api[selector].get("all", [])))
+
+
+def live_catalog(*, allow_prompt=False):
+    snapshot = active_snapshot()
+    if snapshot is None or service_state() != "active":
+        raise CommandError("Yoho is disconnected.")
+    profile = snapshot.name.split(".", 1)[0]
+    secrets_seen = set()
+    for config in operator_profiles(profile):
+        secret = ((config.get("experimental") or {}).get("clash_api") or {}).get("secret")
+        if not secret or secret in secrets_seen:
+            continue
+        secrets_seen.add(secret)
+        try:
+            return catalog_from_api(config, CONTROL, snapshot=snapshot, profile=profile)
+        except urllib.error.HTTPError as error:
+            if error.code not in (401, 403):
+                break
+        except (OSError, ValueError, CommandError):
+            break
+    cmd = ["/usr/bin/sudo"] if allow_prompt else ["/usr/bin/sudo", "-n"]
+    try:
+        raw = run(*cmd, "--", "/usr/bin/cat", ACTIVE, capture_output=True, text=True).stdout
+        return catalog_from_api(json.loads(raw), CONTROL, snapshot=snapshot, profile=profile)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise CommandError("Cannot read the live node. Try 'yoho refresh' or check the service.") from error
+
+
+def stop_probe_process(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def offline_catalog(profile, cancel=None, *, snapshot=None):
+    if os.geteuid() == 0:
+        raise CommandError("Run Yoho as your user to check nodes while disconnected.")
+    if cancel is not None and cancel.is_set():
+        raise CommandError("Check cancelled.")
+    if not (VENDOR_DIR / "token").is_file():
+        raise CommandError("Sign in with 'yoho login' before checking nodes.")
+    source = next((p for p in operator_profiles(profile, exact=True) if profile_selector(p)), None)
+    if source is None:
+        raise CommandError("No saved node list. Run 'yoho refresh' first.")
+    selector = profile_selector(source)
+    route = source.get("route") or {}
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        controller = f"127.0.0.1:{reservation.getsockname()[1]}"
+    dns = source.get("dns") or {}
+    probe_dns = {"servers": dns.get("servers", []), "strategy": "prefer_ipv4"}
+    resolver = route.get("default_domain_resolver")
+    if isinstance(resolver, dict) and resolver.get("server"):
+        probe_dns["final"] = resolver["server"]
+    probe_route = {"final": selector["tag"], "auto_detect_interface": True}
+    if resolver:
+        probe_route["default_domain_resolver"] = resolver
+    # Retain the group membership and detour tags without sing-box's periodic URL tests.
+    outbounds = [
+        {"type": "selector", "tag": outbound["tag"], "outbounds": outbound["outbounds"]}
+        if outbound.get("type") == "urltest" else outbound
+        for outbound in source["outbounds"]
+    ]
+    probe_config = {
+        "log": {"level": "error"},
+        "dns": probe_dns,
+        "outbounds": outbounds,
+        "route": probe_route,
+        "experimental": {"clash_api": {"external_controller": controller, "secret": secrets.token_urlsafe(32)}},
+    }
+    with contextlib.ExitStack() as stack:
+        workspace = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="yoho-probe-")))
+        config_path = workspace / "profile.json"
+        config_path.touch(mode=0o600)
+        config_path.write_text(json.dumps(probe_config, ensure_ascii=False))
+        run(ENGINE, "check", "-c", config_path, cwd=workspace, capture_output=True)
+        proc = subprocess.Popen([ENGINE, "run", "-c", str(config_path)], cwd=workspace,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        stack.callback(stop_probe_process, proc)
+        for _ in range(35):
+            if cancel is not None and cancel.is_set():
+                raise CommandError("Check cancelled.")
+            if proc.poll() is not None:
+                break
+            try:
+                catalog = catalog_from_api(probe_config, controller, snapshot=snapshot, profile=profile, timeout=0.6)
+                catalog.current = None
+                catalog.cleanup = stack.pop_all()
+                return catalog
+            except (OSError, ValueError):
+                time.sleep(0.15)
+    raise CommandError("The separate node tester could not start.")
+
+
+def node_catalog(profile, *, cancel=None):
+    return live_catalog() if service_state() == "active" else offline_catalog(profile, cancel)
+
+
+def requires_restart(catalog, node):
+    return catalog.snapshot is None or node not in catalog.direct_nodes
+
+
+def apply_node(profile, node, snapshot):
+    if active_snapshot() != snapshot:
+        raise CommandError("The connection changed. Check the nodes again.")
+    connect(profile, restart=service_state() == "active", node=node)
+
+
+def probe_delay(catalog, node):
+    query = urllib.parse.urlencode({"timeout": 3500, "url": NODE_PROBE_URL})
+    uri = "/proxies/" + urllib.parse.quote(node, safe="") + "/delay?" + query
+    try:
+        delay = control_request(uri, catalog.secret, timeout=4.25, controller=catalog.controller).get("delay")
+        return delay if type(delay) is int and delay > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def select_live(catalog, node):
+    if catalog.snapshot is None or catalog.snapshot != active_snapshot() or service_state() != "active":
+        raise CommandError("The connection changed. Check the nodes again.")
+    if node not in catalog.nodes:
+        raise CommandError("This node is no longer in the current list.")
+    path = "/proxies/" + urllib.parse.quote(catalog.selector, safe="")
+    target = control_request(path, catalog.secret, controller=catalog.controller)
+    if node not in target.get("all", []):
+        raise CommandError("This node belongs to automatic selection. Use a manual profile to select it.")
+    if target.get("now") != node:
+        control_request(path, catalog.secret, payload={"name": node}, controller=catalog.controller)
+    if control_request(path, catalog.secret, controller=catalog.controller).get("now") != node:
+        raise CommandError("The engine did not confirm the node change.")
+
+
+def choose_node(query):
+    catalog = live_catalog(allow_prompt=sys.stdin.isatty())
+    exact = [node for node in catalog.nodes if node.casefold() == query.casefold()
+             or node.partition(":")[0].casefold() == query.casefold()]
+    matches = exact or [node for node in catalog.nodes if query.casefold() in node.casefold()]
+    if not matches:
+        raise CommandError(f"No node matches {query!r}. Run 'yoho nodes' for names.")
+    if len(matches) != 1:
+        choices = "\n  ".join(matches[:10])
+        raise CommandError(f"More than one node matches {query!r}. Use a more specific name.\n  {choices}")
+    with configuration_lock():
+        if requires_restart(catalog, matches[0]):
+            apply_node(catalog.profile, matches[0], catalog.snapshot)
+        else:
+            select_live(catalog, matches[0])
+    print(f"Current node: {matches[0]} (this connection).")
+
+
+def matching_nodes(nodes, query):
+    matches = [node for node in nodes if not query or query.casefold() in node.casefold()]
+    if not matches:
+        raise CommandError("No nodes match.")
+    return matches
+
+
+def list_nodes(query):
+    catalog = live_catalog(allow_prompt=sys.stdin.isatty())
+    for node in matching_nodes(catalog.nodes, query):
+        print(f"{'*' if node == catalog.current else ' '} {node}")
+
+
+NODE_LABELS = {
+    "新加坡": "Singapore", "香港": "Hong Kong", "洛杉矶": "Los Angeles",
+    "法兰克福": "Frankfurt", "广州": "Guangzhou", "东京": "Tokyo",
+    "首尔": "Seoul", "吉隆坡": "Kuala Lumpur", "伦敦": "London",
+    "中国优化": "China optimized", "中转": "Relay",
+}
+
+
+def node_label(tag):
+    tag = "".join(char for char in tag if char.isprintable())
+    node_id, separator, label = tag.partition(":")
+    if not separator:
+        return " ".join(tag.split()), ""
+    parts = []
+    for part in re.split(r"\s*[·•]\s*", label.strip()):
+        plain = re.sub(r"^[\u3400-\u9fff]+\s+(?=[A-Za-z])", "", part)
+        numbered = re.fullmatch(r"(.+?)(\s+\d+)", plain)
+        if numbered and numbered[1] in NODE_LABELS:
+            plain = NODE_LABELS[numbered[1]] + numbered[2]
+        parts.append(NODE_LABELS.get(plain, plain))
+    return " ".join(" ".join(parts).split()) or node_id, node_id
+
+
+def char_columns(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+
+
+def text_cell(value, columns):
+    size = sum(map(char_columns, value))
+    if size <= columns:
+        return value + " " * (columns - size)
+    result = []
+    used = 0
+    for char in value:
+        width = char_columns(char)
+        if used + width >= columns:
+            break
+        result.append(char)
+        used += width
+    return "".join(result) + "…" + " " * (columns - used - 1)
+
+
+def delay_bar(latency):
+    levels = (100, 175, 250, 350, 500, 750, 1000)
+    filled = 0 if latency is None else 1 + sum(latency <= level for level in levels)
+    return "█" * filled + "░" * (8 - filled)
+
+
+def rank_scan(results, query, count):
+    matching = [item for item in results if item[0] is not None
+                and (not query or query.casefold() in item[1].casefold())]
+    return sorted(matching, key=lambda item: (item[0], item[1]))[:count]
+
+
+def print_node_check(results, current, query, count):
+    ranked = rank_scan(results, query, count)
+    successes = sum(delay is not None for delay, _ in results)
+    print(f"{successes} of {len(results)} reachable · showing {len(ranked)} by delay")
+    if current:
+        print(f"Current node  {node_label(current)[0]}")
+    if ranked:
+        print(f"\n{'#':>3}  {'Delay':>8}  {'':8}  {'Node':28}  ID")
+    for rank, (delay, node) in enumerate(ranked, 1):
+        label, ident = node_label(node)
+        if node == current:
+            label = text_cell(label, 26).rstrip() + " ✓"
+        print(f"{rank:>3}  {str(delay) + ' ms':>8}  {delay_bar(delay)}  "
+              f"{text_cell(label, 28)}  {ident}".rstrip())
+
+
+def scan_catalog(catalog, cancel, progress):
+    results = []
+    limit = min(8, len(catalog.nodes))
+    if not limit:
+        return []
+    remaining = iter(catalog.nodes)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=limit) as pool:
+        pending = {}
+
+        def fill():
+            while len(pending) < limit and not cancel.is_set():
+                node = next(remaining, None)
+                if node is None:
+                    break
+                pending[pool.submit(probe_delay, catalog, node)] = node
+
+        fill()
+        try:
+            while pending and not cancel.is_set():
+                done, _ = concurrent.futures.wait(
+                    pending, timeout=0.15, return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in done:
+                    results.append((future.result(), pending.pop(future)))
+                if done:
+                    progress(len(results), len(catalog.nodes))
+                fill()
+        finally:
+            for future in pending:
+                future.cancel()
+    return results
+
+
+def run_scan(profile, cancel, progress):
+    catalog = node_catalog(profile, cancel=cancel)
+    try:
+        if catalog.snapshot is not None and catalog.profile.endswith("-auto"):
+            # Delay calls update sing-box's URLTest history. Test out of process in auto mode.
+            isolated = offline_catalog(catalog.profile, cancel)
+            try:
+                isolated.nodes = tuple(node for node in catalog.nodes if node in isolated.nodes)
+                if set(isolated.nodes) != set(catalog.nodes):
+                    raise CommandError("The probe list is stale. Refresh this profile and try again.")
+                return catalog, scan_catalog(isolated, cancel, progress)
+            finally:
+                isolated.close()
+        return catalog, scan_catalog(catalog, cancel, progress)
+    except BaseException:
+        catalog.close()
+        raise
+
+
+def sample_dashboard(shortlist, cursor, offline=None, auto_probe=None, health=False, cancel=None):
+    state = service_state()
+    mode = active_profile()
+    opened = None
+    if state == "active" and mode:
+        try:
+            catalog = live_catalog()
+        except CommandError:
+            catalog = None
+        ready = address_families(mode)
+        checked = address_families(mode, check=True) if health else None
+        uptime = uptime_text()
+    else:
+        catalog = offline
+        ready = {4: False, 6: False}
+        checked = None
+        uptime = "—"
+    results = {}
+    notice = ""
+    sampling = catalog
+    try:
+        if catalog is not None and catalog.snapshot is not None and catalog.profile.endswith("-auto"):
+            if auto_probe is None or auto_probe.snapshot != catalog.snapshot:
+                try:
+                    opened = offline_catalog(catalog.profile, cancel, snapshot=catalog.snapshot)
+                except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+                    notice = f"Automatic-mode delays unavailable: {error}"
+                auto_probe = opened
+            sampling = auto_probe
+        else:
+            auto_probe = None
+        if sampling is not None and (cancel is None or not cancel.is_set()):
+            current = catalog.current
+            visible = [tag for tag in shortlist if tag != current and tag in sampling.nodes]
+            # The normal ten-row view fits in one refresh; a larger view is sampled in batches.
+            size = max(0, 10 - int(current in shortlist))
+            if len(visible) > size:
+                pivot = cursor % len(visible)
+                visible = (visible[pivot:] + visible[:pivot])[:size]
+            nodes = ([current] if current in sampling.nodes else []) + visible
+            if nodes:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+                    results = dict(zip(nodes, pool.map(lambda node: probe_delay(sampling, node), nodes)))
+        return state, mode, catalog, ready, uptime, results, checked, auto_probe, notice
+    except BaseException:
+        if opened is not None:
+            opened.close()
+        raise
+
+def dashboard(screen, *, initial_scan=False, query=None, count=10):
+    screen.keypad(True)
+    screen.timeout(180)
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+
+    cancel = threading.Event()
+    progress = queue.SimpleQueue()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    scan = update = switch = None
+    active = latest = auto_probe = None
+    state = "starting"
+    profile = active_profile()
+    ranked = []
+    seen = {}
+    selected = None
+    uptime = "—"
+    ready = {4: False, 6: False}
+    scanned = ""
+    message = ""
+    due = 0.0
+    cursor = 0
+    run_health = False
+    last_health = None
+
+    def start_scan():
+        return pool.submit(run_scan, profile or "tun", cancel, lambda done, total: progress.put((done, total)))
+
+    if initial_scan:
+        scan = start_scan()
+
+    def paint(row, string, attribute=curses.A_NORMAL):
+        if 0 <= row < height and width > 1:
+            try:
+                screen.addnstr(row, 0, text_cell(string, width - 1).rstrip(), width - 1, attribute)
+            except curses.error:
+                pass
+
+    try:
+        while True:
+            now = time.monotonic()
+            while not progress.empty():
+                done, total = progress.get_nowait()
+                scanned = f"Checking nodes {done}/{total}…"
+            if update is not None and update.done():
+                try:
+                    state, profile, active, ready, uptime, delays, checked, next_probe, notice = update.result()
+                    if auto_probe is not None and auto_probe is not next_probe:
+                        auto_probe.close()
+                    auto_probe = next_probe
+                    if notice:
+                        message = notice
+                    seen.update(delays)
+                    if checked is not None and active is not None:
+                        last_health = (active.snapshot, active.current, checked, time.strftime("%H:%M:%S"))
+                except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+                    message = f"Status refresh failed: {error}"
+                update = None
+                run_health = False
+                cursor += 10
+            if switch is not None and switch.done():
+                try:
+                    switch.result()
+                    message = "Connected node changed."
+                    last_health = None
+                except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+                    message = str(error)
+                switch = None
+                due = 0
+            if scan is not None and scan.done():
+                try:
+                    catalog, results = scan.result()
+                    if latest is not None:
+                        latest.close()
+                    latest = catalog
+                    ranked = rank_scan(results, query, count)
+                    seen.update((tag, delay) for delay, tag in results)
+                    labels = sum(delay is not None for delay, _ in results)
+                    scanned = f"Last full check {time.strftime('%H:%M:%S')} · {labels}/{len(results)} reachable"
+                    if selected not in {tag for _, tag in ranked}:
+                        selected = ranked[0][1] if ranked else None
+                    if not ranked:
+                        message = "No reachable nodes match this view."
+                except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+                    scanned = ""
+                    message = f"Check failed: {error}"
+                scan = None
+            if now >= due and update is None and switch is None:
+                shortlist = [tag for _, tag in ranked] if scan is None else []
+                hold = latest if latest and latest.snapshot is None else None
+                update = pool.submit(sample_dashboard, shortlist, cursor, hold, auto_probe, run_health, cancel)
+                due = now + 5
+
+            screen.erase()
+            height, width = screen.getmaxyx()
+            current = active.current if active else None
+            tag = node_label(current)[0] if current else "—"
+            delay = seen.get(current)
+            paint(0, f" YOHO   {state.upper()}   {profile or 'tun'}   {uptime}", curses.A_BOLD)
+            paint(2, f" Active  {tag}    {'—' if delay is None else str(delay) + ' ms'}")
+            paint(3, " " + "   ".join(f"IPv{family} {'ready' if ok else 'unavailable'}"
+                                      for family, ok in ready.items()))
+            if last_health is not None and active is not None and last_health[:2] == (active.snapshot, current):
+                note = " · ".join(f"IPv{family} {'verified' if ok else 'failed'}"
+                                  for family, ok in last_health[2].items())
+                paint(4, f" Internet check {last_health[3]}   {note}")
+            paint(5, " " + (scanned or "Press C to check every node."))
+            if ranked:
+                paint(7, "     Rank     Delay        Node                     ID", curses.A_BOLD)
+                rows = max(0, height - 11)
+                index = next((i for i, (_, name) in enumerate(ranked) if name == selected), 0)
+                offset = max(0, index - rows + 1)
+                for position, (initial, name) in enumerate(ranked[offset:offset + rows], offset):
+                    label, ident = node_label(name)
+                    latest_delay = seen.get(name, initial)
+                    ms = str(latest_delay) + " ms" if latest_delay is not None else "—"
+                    mark = "✓" if current == name else " "
+                    paint(8 + position - offset, f"  {mark}  {position+1:>3}    {ms:>7}       "
+                          f"{text_cell(label, 24)} {ident}",
+                          curses.A_REVERSE if name == selected else curses.A_NORMAL)
+            paint(height - 2, " " + message)
+            paint(height - 1, " ↑/↓ Choose  Enter Use  C Check  H Health  U Up  D Down  Esc Exit", curses.A_BOLD)
+            screen.refresh()
+            key = screen.getch()
+            if key in (27, ord("q"), ord("Q")):
+                return None
+            if key in (ord("c"), ord("C")) and scan is None:
+                scanned = "Starting full check…"
+                message = ""
+                scan = start_scan()
+            elif key in (ord("h"), ord("H")) and update is None:
+                run_health = True
+                due = 0
+            elif key in (ord("u"), ord("U")) and state != "active":
+                return ("up", profile or "tun", None, None)
+            elif key in (ord("d"), ord("D")) and state == "active":
+                return ("down", profile, None, None)
+            elif ranked and key in (curses.KEY_UP, curses.KEY_DOWN):
+                index = next((i for i, (_, name) in enumerate(ranked) if name == selected), 0)
+                index = min(len(ranked)-1, max(0, index + (1 if key == curses.KEY_DOWN else -1)))
+                selected = ranked[index][1]
+            elif ranked and key in (10, 13, curses.KEY_ENTER) and switch is None and latest is not None:
+                if latest.snapshot is None:
+                    return ("pick-offline", latest.profile, selected, active_snapshot())
+                if selected == current:
+                    message = "This is already the active node."
+                elif requires_restart(latest, selected):
+                    return ("pick-online", latest.profile, selected, latest.snapshot)
+                else:
+                    def switch_node(catalog, node):
+                        with configuration_lock():
+                            select_live(catalog, node)
+                    switch = pool.submit(switch_node, latest, selected)
+                    message = f"Switching to {node_label(selected)[0]}…"
+    finally:
+        cancel.set()
+        try:
+            curses.endwin()
+        except curses.error:
+            pass
+        pool.shutdown(wait=True, cancel_futures=True)
+        if scan is not None and not scan.cancelled():
+            try:
+                scan.result()[0].close()
+            except (CommandError, OSError, ValueError, subprocess.CalledProcessError):
+                pass
+        if update is not None and not update.cancelled():
+            try:
+                pending_probe = update.result()[7]
+                if pending_probe is not None and pending_probe is not auto_probe:
+                    pending_probe.close()
+            except (CommandError, OSError, ValueError, subprocess.CalledProcessError):
+                pass
+        if auto_probe is not None:
+            auto_probe.close()
+        if latest is not None:
+            latest.close()
+
+
+def terminal_available():
+    return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") not in ("dumb", "", None)
+
+
+def run_dashboard(*, initial_scan=False, query=None, count=10):
+    if not terminal_available():
+        return status()
+    action = curses.wrapper(dashboard, initial_scan=initial_scan, query=query, count=count)
+    if action is None:
+        return 0
+    operation, profile, node, snapshot = action
+    with configuration_lock():
+        if operation == "down":
+            systemctl("stop", privileged=True)
+            print("Disconnected.")
+        elif operation in ("pick-online", "pick-offline"):
+            if operation == "pick-offline" and service_state() == "active":
+                raise CommandError("The VPN started while you were choosing. Check the nodes again.")
+            apply_node(profile, node, snapshot)
+        else:
+            connect(profile)
+    return 0
+
+
+def check_nodes(query, count):
+    if terminal_available():
+        return run_dashboard(initial_scan=True, query=query, count=count)
+    cancel = threading.Event()
+    def progress(done, total):
+        if done % 10 == 0 or done == total:
+            print(f"Checked {done}/{total}", file=sys.stderr, flush=True)
+    catalog, results = run_scan(active_profile() or "tun", cancel, progress)
+    try:
+        print_node_check(results, catalog.current, query, count)
+        return 0 if rank_scan(results, query, count) else 1
+    finally:
+        catalog.close()
+
+
+def add_profile_flags(parser):
+    parser.add_argument("--proxy", action="store_true", help="use a local HTTP/SOCKS proxy")
+    parser.add_argument("--auto", action="store_true", help="use Yoho's automatic node selection")
+
+
+def arguments():
+    name = Path(sys.argv[0]).name
+    parser = argparse.ArgumentParser(prog=name, description="Control Yoho VPN on this machine.")
+    commands = parser.add_subparsers(dest="action")
+    add_profile_flags(commands.add_parser("up", help="start with the saved profile"))
+    add_profile_flags(commands.add_parser("refresh", help="download and validate a new saved profile"))
+    add_profile_flags(commands.add_parser("enable", aliases=["install-service"], help="connect and start the profile at boot"))
+    commands.add_parser("restart", help="restart the current saved profile and verify traffic")
+    commands.add_parser("down", aliases=["stop"], help="disconnect")
+    commands.add_parser("disable", help="turn off startup at boot")
+    check = commands.add_parser("status", help="show network and boot status")
+    check.add_argument("--check", action="store_true", help="also test IPv4 and IPv6 internet traffic")
+    log = commands.add_parser("logs", help="show the service journal")
+    log.add_argument("-f", "--follow", action="store_true")
+    commands.add_parser("login", help="sign in to Yoho with an email code")
+    commands.add_parser("logout", help="disconnect, clear saved profiles and sign out")
+    nodes = commands.add_parser("nodes", help="list nodes for the active profile")
+    nodes.add_argument("filter", nargs="?", help="show only names containing this text")
+    check_nodes_parser = commands.add_parser("check", help="check every node and display the fastest 10")
+    check_nodes_parser.add_argument("filter", nargs="?", help="display only names containing this text")
+    check_nodes_parser.add_argument("-n", "--count", "--limit", type=int, default=10, metavar="N",
+                                    help="number of matching nodes to display after the full scan (default: 10)")
+    use = commands.add_parser("use", help="select a node for the current connection")
+    use.add_argument("node", nargs="+", help="name or unique fragment")
+    argv = sys.argv[1:]
+    if name == "yoho-up" and (not argv or argv[0].startswith("-")):
+        argv = ["up", *argv]
+    if argv and argv[0] == "speed":
+        argv = ["check", *argv[1:]]
+    if not argv:
+        return argparse.Namespace(action="dashboard")
+    args = parser.parse_args(argv)
+    if args.action == "check" and args.count < 1:
+        parser.error("--count must be positive")
+    return args
+
+
+def main():
+    args = arguments()
+    if args is None:
+        return 0
+    action = args.action
+    if action == "dashboard":
+        return run_dashboard()
+    if action == "status":
+        return status(args.check)
+    if action == "login":
+        run(VENDOR, "login")
+    elif action == "logs":
+        flags = ("-f",) if args.follow else ("-n", "50", "--no-pager")
+        sudo("/usr/bin/journalctl", "-u", SERVICE, *flags)
+    elif action == "use":
+        choose_node(" ".join(args.node))
+    elif action == "nodes":
+        list_nodes(args.filter)
+    elif action == "check":
+        return check_nodes(args.filter, args.count)
+    else:
+        mode = "proxy" if getattr(args, "proxy", False) else "tun"
+        profile = mode + ("-auto" if getattr(args, "auto", False) else "")
+        with configuration_lock():
+            if action in ("up", "enable", "install-service"):
+                connect(profile)
+                if action != "up":
+                    systemctl("enable", privileged=True)
+                    print("Startup at boot enabled.")
+            elif action == "refresh":
+                authorize()
+                fetch_profile(profile)
+                print(f"Saved the updated {profile} profile. Use 'yoho restart' to reload the current profile.")
+            elif action == "restart":
+                connect(active_profile() or "tun", restart=True)
+            elif action in ("down", "stop", "logout"):
+                systemctl("stop", privileged=True)
+                if action == "logout":
+                    systemctl("disable", privileged=True)
+                    snapshot = active_snapshot()
+                    saved = [profile_path(name) for name in PROFILES]
+                    if snapshot is not None:
+                        saved.append(snapshot)
+                    sudo("/usr/bin/rm", "-f", "--", ACTIVE, *saved)
+                    for name in PROFILES:
+                        probe_settings_file(name).unlink(missing_ok=True)
+                    run(VENDOR, "logout")
+                else:
+                    print("Disconnected.")
+            elif action == "disable":
+                systemctl("disable", privileged=True)
+                print("Startup at boot disabled.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"yoho: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nyoho: interrupted", file=sys.stderr)
+        sys.exit(130)

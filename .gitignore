@@ -1,0 +1,21 @@
+# Local Python and build files
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+dist/
+
+# Private runtime files and local captures
+.env
+.env.*
+config.json
+singbox.json
+active.json
+tun*.json
+proxy*.json
+probe-*.json
+preferred-node
+token
+*.log
+*.pem
+*.key
