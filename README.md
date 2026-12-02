@@ -1,26 +1,27 @@
 # Yoho CLI
 
-A terminal dashboard and systemd wrapper for Yoho VPN on Linux. Check every node in your catalog, see the fastest connections by latency, and select one with the arrow keys. Use the same CLI to check IPv4 and IPv6, manage startup at boot, or run a loopback HTTP/SOCKS proxy.
+Yoho is a terminal dashboard and systemd wrapper for Yoho VPN on Linux. Open `yoho check` to browse every node as its delay comes in, or add a clickable indicator to your i3 bar to see the active node’s latency at a glance.
 
 The wrapper uses your Yoho account, the official Linux client for sign-in, and the sing-box engine shipped with that client. The repository contains the wrapper, installer, and systemd unit.
 
 ```text
- YOHO   ACTIVE   tun   45m 33s
- Active  Singapore 4    1541 ms
+ Yoho VPN   ● Connected  ·  tun  ·  45m 33s
+
+ Active node   Singapore 4  ·  154 ms
  IPv4 ready   IPv6 ready
 
  Last full check 09:52:14 · 72/80 reachable
-
-     Rank     Delay        Node
-       1      96 ms        Hong Kong 2
-       2      96 ms        Hong Kong China optimized 2
-       3     101 ms        Hong Kong 4
+ Nodes 1–13 of 80   ·   Lowest delay first
+    Rank      Delay   Node                     ID
+       1      96 ms   Hong Kong 2
+       2      96 ms   Hong Kong China optimized 2
+       3     101 ms   Hong Kong 4
        ⋮
 
- ↑/↓ Choose  Enter Use  C Check  H Health  U Up  D Down  Esc Exit
+ ↑↓ Move  PgUp/Dn Page  Enter Use  C Scan  H Health  U Up  D Down  Esc Exit
 ```
 
-Excerpt from a Ryzen test run. Catalog size, node names, and latency depend on your account and connection.
+Example dashboard. Catalog size, node names, and latency depend on your account and connection.
 
 ## Requirements
 
@@ -60,12 +61,15 @@ Run `yoho` or `vpn` in an interactive terminal. To open over SSH, allocate a ter
 | --- | --- |
 | `C` | Test every node in the current profile and build the latency ranking |
 | `↑` / `↓` | Move the highlight |
+| `PgUp` / `PgDn`, `Home` / `End` | Move by a screen, or jump to the first or last result |
 | `Enter` | Use the highlighted node. The `✓` marks the active node if it appears in the list |
 | `H` | Test live IPv4 and IPv6 traffic |
 | `U` / `D` | Bring the saved profile up or disconnect |
-| `Esc` | Close the dashboard |
+| `Esc` | Cancel outstanding dashboard probes and close the dashboard. The VPN service keeps running |
 
-The first view shows the active node, latency, operating mode, uptime, and IP readiness. A full check measures every available node, discards failed probes from the ranking, and sorts successes by increasing delay. It displays ten by default. Between full checks the dashboard samples the current node and the shortlist about every five seconds when probes finish in time. Rank numbers refer to the last full check, and displayed latency values can change as they’re refreshed.
+The first view shows the active node, latency, operating mode, uptime, and IP readiness. Press `C` to scan the whole catalog. The list opens as soon as the catalog is ready. Rows show `Checking` until their measurements arrive, and you can browse or select a node during the scan. The lowest measured delays appear first. Nodes whose probes failed appear at the bottom as `No reply`. The counter above the table shows your position in the list.
+
+The active node refreshes independently about every five seconds, including during a scan. Between scans, up to four peers are sampled per five-second round. Visible rows have priority, and repeatedly unanswered nodes receive progressively fewer retries. Pressing `C` starts a fresh scan of every node with up to eight probes in flight. The order follows the latest displayed measurements. The highlight follows the same node as its rank changes, while the ✓ marks the node in use.
 
 ```sh
 yoho check                     # Open the dashboard and immediately scan all nodes
@@ -74,9 +78,37 @@ yoho check 'name-fragment' -n 5 # Scan all nodes and limit the displayed matches
 yoho check -n 10 | cat         # Print a table instead of opening the dashboard
 ```
 
-The optional filter matches the original node tag case-insensitively. The count and filter apply after probing, so they affect the display only. Delay is the time reported by sing-box for an HTTPS request through the node. It helps rank responsiveness. Throughput and streaming quality require separate measurements.
+The optional filter matches the original node tag case-insensitively. The count and filter narrow the displayed list. Each full scan still measures the entire catalog. Delay is the time reported by sing-box for an HTTPS request through the node. It helps rank responsiveness. Throughput and streaming quality require separate measurements.
 
 To check nodes before connecting, sign in and run `yoho refresh` to save the default profile, then run `yoho check`. While disconnected, Yoho uses a temporary unprivileged sing-box process to test the saved catalog without adding a system tunnel. You can select a node from that list to connect. A node selected from the dashboard or via `yoho use` applies to that connection. A later fresh connection uses the saved profile’s startup selection.
+
+## i3 bar indicator
+
+`yoho bar` writes one JSON block for an i3bar status producer. An active connection with a measured delay looks like `● Yoho 42 ms`. A stopped VPN shows `○ Yoho Offline`. An active service whose node cannot be measured shows `◐ Yoho Delay unavailable`.
+
+To preview the same readings your bar receives, run these commands in a terminal. Press `Ctrl+C` to stop the watcher.
+
+```sh
+yoho bar                       # One status block
+yoho bar --watch               # Refresh every five seconds
+yoho bar --watch --interval 15 # Refresh every fifteen seconds
+```
+
+For a custom Python status bar, run `yoho bar --watch` as the signed-in user in a background worker. It emits one JSON object per line and defaults to a five-second interval. Set a different cadence with `--interval SECONDS`. Each worker runs one measurement at a time and skips missed intervals when a probe runs long. Insert the latest object immediately before your network block to show Yoho to the left of Wi-Fi. Enable click events in the producer's i3bar header and dispatch left-clicks on the `yoho` block to your terminal. For example, with Ghostty:
+
+```python
+# In the background refresh worker
+with subprocess.Popen(["yoho", "bar", "--watch"], stdout=subprocess.PIPE, text=True) as worker:
+    for line in worker.stdout:
+        events.put(json.loads(line))  # Pass the latest block to your bar render loop.
+
+# In the existing click handler
+if event.get("name") == "yoho" and event.get("button") == 1:
+    subprocess.Popen(["ghostty", "-e", "yoho"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+```
+
+The bar checks the current node only. Clicking opens the dashboard, where `C` starts a full scan and `Esc` returns to the desktop. The systemd service continues to manage the VPN independently of the desktop session.
 
 ## Command reference
 
@@ -92,8 +124,9 @@ To check nodes before connecting, sign in and run `yoho refresh` to save the def
 | `yoho enable [--proxy] [--auto]` | Connect and enable startup at boot. Alias `install-service` |
 | `yoho disable` | Disable startup at boot |
 | `yoho status` | Show connection, account and boot status, current node, live latency, and route or listener readiness |
+| `yoho bar [--watch] [--interval SECONDS]` | Emit the i3bar block once, or stream fresh readings on a configurable interval |
 | `yoho status --check` | Also verify live IPv4 and IPv6 traffic |
-| `yoho check [filter] [-n N]` | Scan the whole catalog and display the fastest matching nodes. Alias `speed` |
+| `yoho check [filter] [-n N]` | Scan the whole catalog and display all matching nodes in delay order. Alias `speed` |
 | `yoho nodes [filter]` | List nodes from the active profile, marking the active node |
 | `yoho use <node>` | Select a node from the active profile by ID, name, or unique substring |
 | `yoho refresh [--proxy] [--auto]` | Fetch and validate an updated saved profile |
@@ -129,15 +162,24 @@ System profiles and the active snapshot live in `/etc/yoho-cli/`. Account data i
 | --- | --- |
 | Installed CLI on an Arch Linux Ryzen desktop | Bare `yoho` opened the dashboard and displayed the active node and live latency |
 | Live traffic check in tunnel mode | `yoho status --check` reported IPv4 and IPv6 verified |
-| Full scan on the live catalog | 80 attempted, 72 reachable, ten displayed in increasing latency order |
-| Keyboard navigation and exit | Arrow keys moved the selection. Esc closed the dashboard with the active node still connected |
-| Local component tests | Covered ranking, cancellation, selecting a nested node, restoring the previous connection after failed selection, and refreshing the isolated automatic-mode tester when the active profile changes |
+| Progressive scan in a 90 × 24 terminal | All 80 nodes were available to browse after 0.30 s. The first measured row appeared after 0.72 s. The scan finished in 18.36 s with 56 reachable nodes |
+| Cancellation | Esc returned to the shell in 0.13 s during a scan and health check. The VPN stayed active |
+| i3 watcher | Three live readings arrived 4.98 s and 5.01 s apart at the default five-second interval |
+| Piped output | `yoho check -n 3` printed three measured rows after scanning the catalog |
 
-To reproduce the main checks on your own connection:
+These timings come from one local tunnel session. Catalog size, reachability, and timings vary by connection.
+
+From the repository root, run the five regression tests with the Python standard library. They cover progressive results, selecting an offline node mid-scan, background retry timing, reusing the automatic-mode tester, and cancelling a pending controller response.
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+To check your own connection, run
 
 ```sh
 yoho status --check
-yoho check -n 10 | cat
+yoho check | cat
 yoho
 ```
 
@@ -169,5 +211,6 @@ Check the progress count against your catalog size. In the dashboard, press `C`,
 | `yoho` | Python CLI, dashboard, node checks, and profile management |
 | `yoho-cli.service` | systemd service for the vendor-bundled sing-box engine |
 | `install.sh` | Installs the CLI, aliases, and unit on Linux |
+| `tests/test_dashboard.py` | Regression tests for scans, the bar watcher, and cancellation |
 
 This project is an independent wrapper. Yoho VPN and sing-box are maintained and distributed by their respective projects. [Yoho VPN](https://yohovpn.com/en/download) · [sing-box documentation](https://sing-box.sagernet.org/)

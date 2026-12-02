@@ -6,16 +6,18 @@ import argparse
 import concurrent.futures
 import contextlib
 import curses
+from collections import deque
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
-import queue
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -47,6 +49,7 @@ NODE_PROBE_URL = "https://1.1.1.1/cdn-cgi/trace"
 PROBE_URLS = ("https://www.gstatic.com/generate_204", "https://example.com/")
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 VENDOR_DIR = CONFIG_HOME / "yoho-vpn"
+PENDING = object()
 
 
 class CommandError(Exception):
@@ -315,7 +318,7 @@ def route_ready(profile, family=4):
     return result.returncode == 0 and re.search(r"\bdev " + INTERFACE + r"\b", result.stdout) is not None
 
 
-def traffic_ready(profile, family):
+def traffic_ready(profile, family, cancel=None):
     options = ["--noproxy", "*"]
     urls = PROBE_URLS if family == 4 else IPV6_PROBE_URLS
     if profile.startswith("proxy"):
@@ -325,22 +328,31 @@ def traffic_ready(profile, family):
             # An IPv4 proxy listener can relay IPv6. Use literal targets to verify the destination family.
             urls = ("https://1.1.1.1/cdn-cgi/trace", "https://1.0.0.1/cdn-cgi/trace")
     for url in urls:
-        result = subprocess.run(
+        if cancel is not None and cancel.is_set():
+            break
+        with subprocess.Popen(
             ["/usr/bin/curl", "-q", f"-{family}", "-fsS", "--connect-timeout", "4", "--max-time", "6",
              "--output", "/dev/null", *options, url],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if result.returncode == 0:
-            return True
+        ) as proc:
+            if cancel is None:
+                proc.wait()
+            else:
+                while proc.poll() is None:
+                    if cancel.wait(0.1):
+                        stop_probe_process(proc)
+                        return False
+            if proc.returncode == 0:
+                return True
     return False
 
 
-def address_families(profile, *, check=False):
+def address_families(profile, *, check=False, cancel=None):
     ready = {family: route_ready(profile, family) for family in (4, 6)}
     if not check or not any(ready.values()):
         return ready
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        tasks = {family: pool.submit(traffic_ready, profile, family) for family in ready if ready[family]}
+        tasks = {family: pool.submit(traffic_ready, profile, family, cancel) for family in ready if ready[family]}
         return {family: tasks[family].result() if family in tasks else False for family in ready}
 
 
@@ -442,6 +454,81 @@ def resolved_preference():
         return "automatic"
 
 
+class ActiveNodeProbe:
+    """Keep automatic-mode measurements isolated for the lifetime of the active snapshot."""
+
+    def __init__(self):
+        self.isolated = None
+
+    def close(self):
+        if self.isolated is not None:
+            self.isolated.close()
+            self.isolated = None
+
+    def measure(self, catalog, cancel=None):
+        if self.isolated is not None and self.isolated.snapshot != catalog.snapshot:
+            self.close()
+        node = catalog.current
+        if node is None:
+            return None
+        if catalog.profile.endswith("-auto"):
+            if self.isolated is None:
+                self.isolated = offline_catalog(catalog.profile, cancel, snapshot=catalog.snapshot)
+            catalog = self.isolated
+        return probe_delay(catalog, node, cancel) if node in catalog.nodes else None
+
+
+def current_node_delay(catalog):
+    with contextlib.closing(ActiveNodeProbe()) as meter:
+        return meter.measure(catalog)
+
+
+def bar_block(meter=None):
+    if meter is None:
+        with contextlib.closing(ActiveNodeProbe()) as one_shot:
+            return bar_block(one_shot)
+    state = service_state()
+    label = {"inactive": "○ Yoho Offline", "activating": "◐ Yoho Starting",
+             "deactivating": "◐ Yoho Stopping", "failed": "× Yoho Failed"}.get(state, "◌ Yoho Unavailable")
+    if state == "active":
+        label = "◐ Yoho Delay unavailable"
+        try:
+            delay = meter.measure(live_catalog(state=state))
+            if delay is not None:
+                label = f"● Yoho {delay} ms"
+        except (CommandError, OSError, ValueError, subprocess.CalledProcessError):
+            meter.close()
+    else:
+        meter.close()
+    return {"name": "yoho", "full_text": label}
+
+
+def run_bar(watch, interval):
+    stop = threading.Event()
+    if watch:
+        previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    try:
+        with contextlib.closing(ActiveNodeProbe()) as meter:
+            due = time.monotonic()
+            while not stop.is_set():
+                print(json.dumps(bar_block(meter), ensure_ascii=False), flush=True)
+                if not watch:
+                    break
+                due += interval
+                now = time.monotonic()
+                if due <= now:
+                    due += ((now - due) // interval + 1) * interval
+                stop.wait(due - now)
+    except BrokenPipeError:
+        # The status producer exited. Avoid a second flush on the closed pipe at shutdown.
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+    finally:
+        if watch:
+            signal.signal(signal.SIGTERM, previous)
+    return 0
+
+
 def status(check=False):
     state = service_state()
     profile = active_profile()
@@ -460,16 +547,7 @@ def status(check=False):
         catalog = live_catalog()
         tag = catalog.current
         label, node_id = node_label(tag) if tag else ("Unknown","")
-        delay = None
-        if tag and catalog.profile.endswith("-auto"):
-            probe = offline_catalog(catalog.profile)
-            try:
-                if tag in probe.nodes:
-                    delay = probe_delay(probe, tag)
-            finally:
-                probe.close()
-        elif tag:
-            delay = probe_delay(catalog, tag)
+        delay = current_node_delay(catalog)
         suffix = f" [{node_id}]" if node_id else ""
         print(f"Node  {label}{suffix}  |  Delay  {delay} ms (live)" if delay else
               f"Node  {label}{suffix}  |  Delay  unavailable")
@@ -610,9 +688,9 @@ def catalog_from_api(data, controller, *, snapshot, profile, timeout=3):
                    snapshot, profile, direct_nodes=tuple(api[selector].get("all", [])))
 
 
-def live_catalog(*, allow_prompt=False):
+def live_catalog(*, allow_prompt=False, state=None):
     snapshot = active_snapshot()
-    if snapshot is None or service_state() != "active":
+    if snapshot is None or (state if state is not None else service_state()) != "active":
         raise CommandError("Yoho is disconnected.")
     profile = snapshot.name.split(".", 1)[0]
     secrets_seen = set()
@@ -721,14 +799,55 @@ def apply_node(profile, node, snapshot):
     connect(profile, restart=service_state() == "active", node=node)
 
 
-def probe_delay(catalog, node):
+class ProbeCancellation(threading.Event):
+    """Wake workers blocked on a delay response from the local controller."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+        self.sockets = set()
+
+    @contextlib.contextmanager
+    def track(self, sock):
+        with self.lock:
+            if self.is_set():
+                raise InterruptedError("Probe cancelled")
+            self.sockets.add(sock)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.sockets.discard(sock)
+
+    def set(self):
+        with self.lock:
+            super().set()
+            for sock in self.sockets:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+
+def probe_delay(catalog, node, cancel=None):
+    if cancel is not None and cancel.is_set():
+        return None
     query = urllib.parse.urlencode({"timeout": 3500, "url": NODE_PROBE_URL})
     uri = "/proxies/" + urllib.parse.quote(node, safe="") + "/delay?" + query
+    # This endpoint is always on the loopback controller. Direct HTTP also avoids
+    # constructing a proxy/HTTPS opener for each node in a scan.
+    conn = http.client.HTTPConnection(catalog.controller, timeout=4.25)
     try:
-        delay = control_request(uri, catalog.secret, timeout=4.25, controller=catalog.controller).get("delay")
-        return delay if type(delay) is int and delay > 0 else None
-    except (OSError, ValueError):
+        conn.connect()
+        with cancel.track(conn.sock) if cancel is not None else contextlib.nullcontext():
+            conn.request("GET", uri, headers={"Authorization": f"Bearer {catalog.secret}"})
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    return None
+                delay = json.load(response).get("delay")
+                return delay if type(delay) is int and delay > 0 else None
+    except (OSError, ValueError, http.client.HTTPException):
         return None
+    finally:
+        conn.close()
 
 
 def select_live(catalog, node):
@@ -828,9 +947,16 @@ def delay_bar(latency):
 
 
 def rank_scan(results, query, count):
-    matching = [item for item in results if item[0] is not None
-                and (not query or query.casefold() in item[1].casefold())]
-    return sorted(matching, key=lambda item: (item[0], item[1]))[:count]
+    needle = query.casefold() if query else ""
+    matching = (item for item in results if needle in item[1].casefold())
+    def order(item):
+        delay, node = item
+        if delay is PENDING:
+            return (1, 0, node)
+        if delay is None:
+            return (2, 0, node)
+        return (0, delay, node)
+    return sorted(matching, key=order)[:count]
 
 
 def print_node_check(results, current, query, count):
@@ -845,16 +971,19 @@ def print_node_check(results, current, query, count):
         label, ident = node_label(node)
         if node == current:
             label = text_cell(label, 26).rstrip() + " ✓"
-        print(f"{rank:>3}  {str(delay) + ' ms':>8}  {delay_bar(delay)}  "
+        reading = f"{delay} ms" if delay is not None else "No reply"
+        print(f"{rank:>3}  {reading:>8}  {delay_bar(delay)}  "
               f"{text_cell(label, 28)}  {ident}".rstrip())
 
 
-def scan_catalog(catalog, cancel, progress):
+def scan_catalog(catalog, cancel, progress, *, nodes=None):
     results = []
-    limit = min(8, len(catalog.nodes))
+    if nodes is None:
+        nodes = catalog.nodes
+    limit = min(8, len(nodes))
     if not limit:
         return []
-    remaining = iter(catalog.nodes)
+    remaining = iter(nodes)
     with concurrent.futures.ThreadPoolExecutor(max_workers=limit) as pool:
         pending = {}
 
@@ -874,7 +1003,7 @@ def scan_catalog(catalog, cancel, progress):
                 for future in done:
                     results.append((future.result(), pending.pop(future)))
                 if done:
-                    progress(len(results), len(catalog.nodes))
+                    progress(len(results), len(nodes))
                 fill()
         finally:
             for future in pending:
@@ -882,106 +1011,205 @@ def scan_catalog(catalog, cancel, progress):
     return results
 
 
-def run_scan(profile, cancel, progress):
+def open_scan_catalog(profile, cancel):
+    expected_snapshot = active_snapshot()
     catalog = node_catalog(profile, cancel=cancel)
+    tester = catalog
     try:
         if catalog.snapshot is not None and catalog.profile.endswith("-auto"):
-            # Delay calls update sing-box's URLTest history. Test out of process in auto mode.
-            isolated = offline_catalog(catalog.profile, cancel)
-            try:
-                isolated.nodes = tuple(node for node in catalog.nodes if node in isolated.nodes)
-                if set(isolated.nodes) != set(catalog.nodes):
-                    raise CommandError("The probe list is stale. Refresh this profile and try again.")
-                return catalog, scan_catalog(isolated, cancel, progress)
-            finally:
-                isolated.close()
-        return catalog, scan_catalog(catalog, cancel, progress)
+            tester = offline_catalog(catalog.profile, cancel, snapshot=catalog.snapshot)
+            if not set(catalog.nodes).issubset(tester.nodes):
+                raise CommandError("The probe list is stale. Refresh this profile and try again.")
+        return catalog, tester, catalog.snapshot or expected_snapshot
+    except BaseException:
+        tester.close()
+        if tester is not catalog:
+            catalog.close()
+        raise
+
+
+def run_scan(profile, cancel, progress):
+    catalog, tester, _ = open_scan_catalog(profile, cancel)
+    try:
+        results = scan_catalog(tester, cancel, progress, nodes=catalog.nodes)
+        return catalog, results
     except BaseException:
         catalog.close()
         raise
+    finally:
+        if tester is not catalog:
+            tester.close()
 
 
-def sample_dashboard(shortlist, cursor, offline=None, auto_probe=None, health=False, cancel=None):
+class DashboardNodes:
+    """Own the catalog, its probe engine, and the bounded set of in-flight checks."""
+
+    def __init__(self, query, count):
+        self.query, self.count = query, count
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        self.cancel = ProbeCancellation()
+        self.catalog = self.tester = self.opening = None
+        self.expected_snapshot = None
+        self.remaining = None
+        self.pending = {}
+        self.delays = {}
+        self.samples = {}
+        self.ranked = []
+        self.summary = ""
+        self.next_refresh = 0
+
+    def start(self, profile):
+        if self.opening is not None or self.remaining is not None:
+            return
+        self.cancel.set()
+        self.cancel = ProbeCancellation()
+        self.opening = self.pool.submit(open_scan_catalog, profile, self.cancel)
+        self.summary = "Opening node catalog…"
+
+    def release_catalog(self):
+        if self.tester is not None and self.tester is not self.catalog:
+            self.tester.close()
+        if self.catalog is not None:
+            self.catalog.close()
+
+    def submit(self, node):
+        job = self.pool.submit(probe_delay, self.tester, node, self.cancel)
+        self.pending[job] = node
+
+    def background_nodes(self, now, visible, current):
+        on_screen, other = [], []
+        for node, (last, failures) in self.samples.items():
+            if node == current:
+                continue
+            delay = (15 if node in visible else 60)
+            if failures:
+                delay = max(delay, min(300, 30 * 2 ** min(4, failures - 1)))
+            if now - last >= delay:
+                (on_screen if node in visible else other).append((last, node))
+        on_screen.sort()
+        other.sort()
+        picks = on_screen[:3] + other[:1]
+        picks += (on_screen[3:] + other[1:])[:4 - len(picks)]
+        return [node for _, node in picks]
+
+    def reorder(self):
+        self.ranked = rank_scan(((ms, node) for node, ms in self.delays.items()), self.query, self.count)
+
+    def poll(self, now, visible, active, state):
+        changed = False
+        for job, node in list(self.pending.items()):
+            if not job.done():
+                continue
+            del self.pending[job]
+            delay = job.result()
+            if self.opening is None:
+                self.delays[node] = delay
+                failures = self.samples.get(node, (0, 0))[1] + 1 if delay is None else 0
+                self.samples[node] = (now, failures)
+                changed = True
+
+        if self.opening is not None and self.opening.done() and not self.pending:
+            opening, self.opening = self.opening, None
+            try:
+                catalog, tester, expected = opening.result()
+            except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+                self.summary = f"Check failed: {error}"
+                return True
+            self.release_catalog()
+            self.catalog, self.tester, self.expected_snapshot = catalog, tester, expected
+            self.remaining = deque(catalog.nodes)
+            self.delays = dict.fromkeys(catalog.nodes, PENDING)
+            self.samples.clear()
+            changed = True
+
+        if changed:
+            self.reorder()
+
+        if self.remaining is not None:
+            while self.remaining and len(self.pending) < 8:
+                self.submit(self.remaining.popleft())
+            total = len(self.delays)
+            done = len(self.samples)
+            self.summary = f"Checking nodes {done}/{total}…"
+            if not self.pending:
+                self.remaining = None
+                successes = sum(ms is not None for ms in self.delays.values())
+                self.summary = f"Last full check {time.strftime('%H:%M:%S')} · {successes}/{total} reachable"
+                self.next_refresh = now + 5
+        elif self.catalog and not self.opening and not self.pending and now >= self.next_refresh:
+            offline = state == "inactive" and self.catalog.snapshot is None
+            same_session = active is not None and self.catalog.snapshot == active.snapshot
+            if offline or same_session:
+                current = active.current if active else None
+                for node in self.background_nodes(now, visible, current):
+                    self.submit(node)
+            self.next_refresh = now + 5
+        return changed
+
+    def close(self):
+        self.cancel.set()
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        if self.opening is not None and not self.opening.cancelled():
+            try:
+                catalog, tester, _ = self.opening.result()
+                if tester is not catalog:
+                    tester.close()
+                catalog.close()
+            except (CommandError, OSError, ValueError, subprocess.CalledProcessError):
+                pass
+        self.release_catalog()
+
+
+def sample_connection(meter, cancel):
     state = service_state()
-    mode = active_profile()
-    opened = None
-    if state == "active" and mode:
-        try:
-            catalog = live_catalog()
-        except CommandError:
-            catalog = None
-        ready = address_families(mode)
-        checked = address_families(mode, check=True) if health else None
-        uptime = uptime_text()
-    else:
-        catalog = offline
-        ready = {4: False, 6: False}
-        checked = None
-        uptime = "—"
-    results = {}
-    notice = ""
-    sampling = catalog
+    profile = active_profile()
+    if state != "active" or not profile:
+        meter.close()
+        return state, profile, None, {}, "—", None, ""
+    ready = address_families(profile)
+    uptime = uptime_text()
+    catalog = None
     try:
-        if catalog is not None and catalog.snapshot is not None and catalog.profile.endswith("-auto"):
-            if auto_probe is None or auto_probe.snapshot != catalog.snapshot:
-                try:
-                    opened = offline_catalog(catalog.profile, cancel, snapshot=catalog.snapshot)
-                except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
-                    notice = f"Automatic-mode delays unavailable: {error}"
-                auto_probe = opened
-            sampling = auto_probe
-        else:
-            auto_probe = None
-        if sampling is not None and (cancel is None or not cancel.is_set()):
-            current = catalog.current
-            visible = [tag for tag in shortlist if tag != current and tag in sampling.nodes]
-            # The normal ten-row view fits in one refresh; a larger view is sampled in batches.
-            size = max(0, 10 - int(current in shortlist))
-            if len(visible) > size:
-                pivot = cursor % len(visible)
-                visible = (visible[pivot:] + visible[:pivot])[:size]
-            nodes = ([current] if current in sampling.nodes else []) + visible
-            if nodes:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
-                    results = dict(zip(nodes, pool.map(lambda node: probe_delay(sampling, node), nodes)))
-        return state, mode, catalog, ready, uptime, results, checked, auto_probe, notice
-    except BaseException:
-        if opened is not None:
-            opened.close()
-        raise
+        catalog = live_catalog(state=state)
+        delay = meter.measure(catalog, cancel)
+        return state, profile, catalog, ready, uptime, delay, ""
+    except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        meter.close()
+        return state, profile, catalog, ready, uptime, None, str(error)
 
-def dashboard(screen, *, initial_scan=False, query=None, count=10):
+
+def dashboard(screen, *, initial_scan=False, query=None, count=None):
     screen.keypad(True)
-    screen.timeout(180)
+    curses.set_escdelay(min(curses.get_escdelay(), 100))
     try:
         curses.curs_set(0)
     except curses.error:
         pass
 
-    cancel = threading.Event()
-    progress = queue.SimpleQueue()
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
-    scan = update = switch = None
-    active = latest = auto_probe = None
+    cancel = ProbeCancellation()
+    meter = ActiveNodeProbe()
+    table = DashboardNodes(query, count)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    update = health = switch = None
+    active = None
     state = "starting"
     profile = active_profile()
-    ranked = []
-    seen = {}
+    offset = 0
     selected = None
-    uptime = "—"
-    ready = {4: False, 6: False}
-    scanned = ""
+    pinned = False
+    uptime, active_delay = "—", None
+    ready = {}
     message = ""
     due = 0.0
-    cursor = 0
-    run_health = False
     last_health = None
-
-    def start_scan():
-        return pool.submit(run_scan, profile or "tun", cancel, lambda done, total: progress.put((done, total)))
+    health_key = None
+    discard_update = False
+    visible = set()
+    dirty = True
+    dimensions = None
 
     if initial_scan:
-        scan = start_scan()
+        table.start(profile or "tun")
 
     def paint(row, string, attribute=curses.A_NORMAL):
         if 0 <= row < height and width > 1:
@@ -993,25 +1221,30 @@ def dashboard(screen, *, initial_scan=False, query=None, count=10):
     try:
         while True:
             now = time.monotonic()
-            while not progress.empty():
-                done, total = progress.get_nowait()
-                scanned = f"Checking nodes {done}/{total}…"
             if update is not None and update.done():
                 try:
-                    state, profile, active, ready, uptime, delays, checked, next_probe, notice = update.result()
-                    if auto_probe is not None and auto_probe is not next_probe:
-                        auto_probe.close()
-                    auto_probe = next_probe
-                    if notice:
-                        message = notice
-                    seen.update(delays)
-                    if checked is not None and active is not None:
-                        last_health = (active.snapshot, active.current, checked, time.strftime("%H:%M:%S"))
+                    reading = update.result()
+                    if not discard_update:
+                        state, profile, active, ready, uptime, active_delay, notice = reading
+                        if notice:
+                            message = notice
+                        if (active and table.catalog and active.snapshot == table.catalog.snapshot
+                                and table.remaining is None and table.opening is None and active.current in table.delays):
+                            table.delays[active.current] = active_delay
+                            table.reorder()
                 except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
                     message = f"Status refresh failed: {error}"
                 update = None
-                run_health = False
-                cursor += 10
+                discard_update = False
+                dirty = True
+            if health is not None and health.done():
+                try:
+                    last_health = (*health_key, health.result(), time.strftime("%H:%M:%S"))
+                    message = ""
+                except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                    message = f"Health check failed: {error}"
+                health = None
+                dirty = True
             if switch is not None and switch.done():
                 try:
                     switch.result()
@@ -1021,81 +1254,103 @@ def dashboard(screen, *, initial_scan=False, query=None, count=10):
                     message = str(error)
                 switch = None
                 due = 0
-            if scan is not None and scan.done():
-                try:
-                    catalog, results = scan.result()
-                    if latest is not None:
-                        latest.close()
-                    latest = catalog
-                    ranked = rank_scan(results, query, count)
-                    seen.update((tag, delay) for delay, tag in results)
-                    labels = sum(delay is not None for delay, _ in results)
-                    scanned = f"Last full check {time.strftime('%H:%M:%S')} · {labels}/{len(results)} reachable"
-                    if selected not in {tag for _, tag in ranked}:
-                        selected = ranked[0][1] if ranked else None
-                    if not ranked:
-                        message = "No reachable nodes match this view."
-                except (CommandError, OSError, ValueError, subprocess.CalledProcessError) as error:
-                    scanned = ""
-                    message = f"Check failed: {error}"
-                scan = None
+                dirty = True
             if now >= due and update is None and switch is None:
-                shortlist = [tag for _, tag in ranked] if scan is None else []
-                hold = latest if latest and latest.snapshot is None else None
-                update = pool.submit(sample_dashboard, shortlist, cursor, hold, auto_probe, run_health, cancel)
+                update = pool.submit(sample_connection, meter, cancel)
                 due = now + 5
 
-            screen.erase()
+            dirty = table.poll(now, visible, active, state) or dirty
+            ranked = table.ranked
+            latest = table.catalog
             height, width = screen.getmaxyx()
+            rows = max(0, height - 11)
             current = active.current if active else None
-            tag = node_label(current)[0] if current else "—"
-            delay = seen.get(current)
-            paint(0, f" YOHO   {state.upper()}   {profile or 'tun'}   {uptime}", curses.A_BOLD)
-            paint(2, f" Active  {tag}    {'—' if delay is None else str(delay) + ' ms'}")
-            paint(3, " " + "   ".join(f"IPv{family} {'ready' if ok else 'unavailable'}"
-                                      for family, ok in ready.items()))
-            if last_health is not None and active is not None and last_health[:2] == (active.snapshot, current):
-                note = " · ".join(f"IPv{family} {'verified' if ok else 'failed'}"
-                                  for family, ok in last_health[2].items())
-                paint(4, f" Internet check {last_health[3]}   {note}")
-            paint(5, " " + (scanned or "Press C to check every node."))
-            if ranked:
-                paint(7, "     Rank     Delay        Node                     ID", curses.A_BOLD)
-                rows = max(0, height - 11)
-                index = next((i for i, (_, name) in enumerate(ranked) if name == selected), 0)
-                offset = max(0, index - rows + 1)
-                for position, (initial, name) in enumerate(ranked[offset:offset + rows], offset):
-                    label, ident = node_label(name)
-                    latest_delay = seen.get(name, initial)
-                    ms = str(latest_delay) + " ms" if latest_delay is not None else "—"
-                    mark = "✓" if current == name else " "
-                    paint(8 + position - offset, f"  {mark}  {position+1:>3}    {ms:>7}       "
-                          f"{text_cell(label, 24)} {ident}",
-                          curses.A_REVERSE if name == selected else curses.A_NORMAL)
-            paint(height - 2, " " + message)
-            paint(height - 1, " ↑/↓ Choose  Enter Use  C Check  H Health  U Up  D Down  Esc Exit", curses.A_BOLD)
-            screen.refresh()
+            if dirty or dimensions != (height, width):
+                dirty = False
+                dimensions = height, width
+                screen.erase()
+                visible = set()
+                if ranked:
+                    if not pinned or selected not in table.delays:
+                        selected = ranked[0][1]
+                    index = next((i for i, (_, name) in enumerate(ranked) if name == selected), 0)
+                    selected = ranked[index][1]
+                    if table.remaining is None and table.opening is None:
+                        pinned = True
+                tag = node_label(current)[0] if current else "—"
+                delay = active_delay
+                connected = state == "active"
+                state_text = {"active": "● Connected", "inactive": "○ Offline"}.get(state, state.title() or "Unavailable")
+                detail = f"  ·  {profile}  ·  {uptime}" if connected and profile else ""
+                paint(0, f" Yoho VPN   {state_text}{detail}", curses.A_BOLD)
+                if connected:
+                    reading = f"{delay} ms" if delay is not None else "Delay unavailable"
+                    paint(2, f" Active node   {tag}  ·  {reading}")
+                    paint(3, " " + "   ".join(f"IPv{family} {'ready' if ok else 'unavailable'}"
+                                              for family, ok in ready.items()))
+                elif state == "inactive":
+                    paint(2, " Press U to connect or C to check saved nodes.")
+                if last_health is not None and active is not None and last_health[:2] == (active.snapshot, current):
+                    note = " · ".join(f"IPv{family} {'verified' if ok else 'failed'}"
+                                      for family, ok in last_health[2].items())
+                    paint(4, f" Internet check {last_health[3]}   {note}")
+                paint(5, " " + (table.summary or "Press C to measure delay for every node."))
+                if ranked and rows:
+                    offset = max(0, min(max(offset, index - rows + 1), index, len(ranked) - rows))
+                    paint(6, f" Nodes {offset + 1}–{min(offset + rows, len(ranked))} of {len(ranked)}   ·   Lowest delay first")
+                    paint(7, "    Rank      Delay   Node                     ID", curses.A_BOLD)
+                    for position, (latest_delay, name) in enumerate(ranked[offset:offset + rows], offset):
+                        visible.add(name)
+                        label, ident = node_label(name)
+                        if latest_delay is PENDING:
+                            ms = "Checking"
+                        else:
+                            ms = f"{latest_delay} ms" if latest_delay is not None else "No reply"
+                        mark = "✓" if current == name else " "
+                        paint(8 + position - offset, f"  {mark}  {position+1:>3}   {ms:>8}   "
+                              f"{text_cell(label, 24)} {ident}",
+                              curses.A_REVERSE if name == selected else curses.A_NORMAL)
+                elif latest and not ranked:
+                    paint(6, " No nodes match this view.")
+                elif ranked:
+                    paint(6, " Enlarge the terminal to browse nodes.")
+                paint(height - 2, " " + message)
+                keys = " ↑↓ Move  PgUp/Dn Page  Enter Use  C Scan  H Health  U Up  D Down  Esc Exit"
+                if width <= len(keys):
+                    keys = " ↑↓ Move  Enter Use  C Scan  Esc Exit"
+                paint(height - 1, keys, curses.A_BOLD)
+                screen.refresh()
+            screen.timeout(60 if table.remaining is not None else 180)
             key = screen.getch()
             if key in (27, ord("q"), ord("Q")):
                 return None
-            if key in (ord("c"), ord("C")) and scan is None:
-                scanned = "Starting full check…"
+            if key == -1:
+                continue
+            dirty = True
+            if key in (ord("c"), ord("C")):
                 message = ""
-                scan = start_scan()
-            elif key in (ord("h"), ord("H")) and update is None:
-                run_health = True
-                due = 0
+                table.start(profile or "tun")
+            elif key in (ord("h"), ord("H")) and health is None:
+                if active is None:
+                    message = "Connect before running a health check."
+                else:
+                    health_key = active.snapshot, active.current
+                    health = pool.submit(address_families, profile, check=True, cancel=cancel)
+                    message = "Checking IPv4 and IPv6…"
             elif key in (ord("u"), ord("U")) and state != "active":
                 return ("up", profile or "tun", None, None)
             elif key in (ord("d"), ord("D")) and state == "active":
                 return ("down", profile, None, None)
-            elif ranked and key in (curses.KEY_UP, curses.KEY_DOWN):
-                index = next((i for i, (_, name) in enumerate(ranked) if name == selected), 0)
-                index = min(len(ranked)-1, max(0, index + (1 if key == curses.KEY_DOWN else -1)))
+            elif ranked and rows and key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE,
+                                             curses.KEY_HOME, curses.KEY_END):
+                steps = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -max(1, rows),
+                         curses.KEY_NPAGE: max(1, rows), curses.KEY_HOME: -len(ranked), curses.KEY_END: len(ranked)}
+                index = min(len(ranked) - 1, max(0, index + steps[key]))
                 selected = ranked[index][1]
-            elif ranked and key in (10, 13, curses.KEY_ENTER) and switch is None and latest is not None:
+                pinned = True
+            elif ranked and rows and key in (10, 13, curses.KEY_ENTER) and switch is None and latest is not None:
                 if latest.snapshot is None:
-                    return ("pick-offline", latest.profile, selected, active_snapshot())
+                    return ("pick-offline", latest.profile, selected, table.expected_snapshot)
                 if selected == current:
                     message = "This is already the active node."
                 elif requires_restart(latest, selected):
@@ -1104,38 +1359,21 @@ def dashboard(screen, *, initial_scan=False, query=None, count=10):
                     def switch_node(catalog, node):
                         with configuration_lock():
                             select_live(catalog, node)
+                    discard_update = update is not None
                     switch = pool.submit(switch_node, latest, selected)
                     message = f"Switching to {node_label(selected)[0]}…"
     finally:
         cancel.set()
-        try:
-            curses.endwin()
-        except curses.error:
-            pass
+        table.close()
         pool.shutdown(wait=True, cancel_futures=True)
-        if scan is not None and not scan.cancelled():
-            try:
-                scan.result()[0].close()
-            except (CommandError, OSError, ValueError, subprocess.CalledProcessError):
-                pass
-        if update is not None and not update.cancelled():
-            try:
-                pending_probe = update.result()[7]
-                if pending_probe is not None and pending_probe is not auto_probe:
-                    pending_probe.close()
-            except (CommandError, OSError, ValueError, subprocess.CalledProcessError):
-                pass
-        if auto_probe is not None:
-            auto_probe.close()
-        if latest is not None:
-            latest.close()
+        meter.close()
 
 
 def terminal_available():
     return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") not in ("dumb", "", None)
 
 
-def run_dashboard(*, initial_scan=False, query=None, count=10):
+def run_dashboard(*, initial_scan=False, query=None, count=None):
     if not terminal_available():
         return status()
     action = curses.wrapper(dashboard, initial_scan=initial_scan, query=query, count=count)
@@ -1165,7 +1403,7 @@ def check_nodes(query, count):
     catalog, results = run_scan(active_profile() or "tun", cancel, progress)
     try:
         print_node_check(results, catalog.current, query, count)
-        return 0 if rank_scan(results, query, count) else 1
+        return 0 if any(ms is not None for ms, _ in rank_scan(results, query, count)) else 1
     finally:
         catalog.close()
 
@@ -1186,6 +1424,10 @@ def arguments():
     commands.add_parser("down", aliases=["stop"], help="disconnect")
     commands.add_parser("disable", help="turn off startup at boot")
     check = commands.add_parser("status", help="show network and boot status")
+    bar = commands.add_parser("bar", help="print the i3bar connection and delay block")
+    bar.add_argument("--watch", action="store_true", help="stream one JSON block per reading")
+    bar.add_argument("--interval", type=int, default=5, metavar="SECONDS",
+                     help="seconds between readings with --watch (default: 5)")
     check.add_argument("--check", action="store_true", help="also test IPv4 and IPv6 internet traffic")
     log = commands.add_parser("logs", help="show the service journal")
     log.add_argument("-f", "--follow", action="store_true")
@@ -1193,10 +1435,10 @@ def arguments():
     commands.add_parser("logout", help="disconnect, clear saved profiles and sign out")
     nodes = commands.add_parser("nodes", help="list nodes for the active profile")
     nodes.add_argument("filter", nargs="?", help="show only names containing this text")
-    check_nodes_parser = commands.add_parser("check", help="check every node and display the fastest 10")
+    check_nodes_parser = commands.add_parser("check", help="check every node and sort by measured delay")
     check_nodes_parser.add_argument("filter", nargs="?", help="display only names containing this text")
-    check_nodes_parser.add_argument("-n", "--count", "--limit", type=int, default=10, metavar="N",
-                                    help="number of matching nodes to display after the full scan (default: 10)")
+    check_nodes_parser.add_argument("-n", "--count", "--limit", type=int, metavar="N",
+                                    help="limit the results to N matching nodes (default: show all)")
     use = commands.add_parser("use", help="select a node for the current connection")
     use.add_argument("node", nargs="+", help="name or unique fragment")
     argv = sys.argv[1:]
@@ -1207,8 +1449,10 @@ def arguments():
     if not argv:
         return argparse.Namespace(action="dashboard")
     args = parser.parse_args(argv)
-    if args.action == "check" and args.count < 1:
+    if args.action == "check" and args.count is not None and args.count < 1:
         parser.error("--count must be positive")
+    if args.action == "bar" and args.interval < 1:
+        parser.error("--interval must be at least one second")
     return args
 
 
@@ -1221,6 +1465,8 @@ def main():
         return run_dashboard()
     if action == "status":
         return status(args.check)
+    if action == "bar":
+        return run_bar(args.watch, args.interval)
     if action == "login":
         run(VENDOR, "login")
     elif action == "logs":
